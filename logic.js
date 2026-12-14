@@ -8,14 +8,14 @@ const avg = a => a.reduce((x, y) => x + y, 0) / a.length;
 // 7-day moving average of weigh-ins ending on `date`
 export function ma7(weights, date) {
   const n = dn(date), w = weights.filter(x => dn(x.date) <= n && dn(x.date) > n - 7);
-  return w.length ? avg(w.map(x => x.lb)) : null;
+  return w.length ? avg(w.map(x => x.kg)) : null;
 }
 
-// least-squares trend, lb/day, over the last `days` of weigh-ins
+// least-squares trend, kg/day, over the last `days` of weigh-ins
 export function slope(weights, days = 21) {
   if (!weights.length) return null;
   const end = Math.max(...weights.map(w => dn(w.date)));
-  const p = weights.filter(w => dn(w.date) > end - days).map(w => [dn(w.date), w.lb]);
+  const p = weights.filter(w => dn(w.date) > end - days).map(w => [dn(w.date), w.kg]);
   if (p.length < 3) return null;
   const mx = avg(p.map(q => q[0])), my = avg(p.map(q => q[1]));
   let num = 0, den = 0;
@@ -27,7 +27,7 @@ export function slope(weights, days = 21) {
 export function projection(weights, goal, now) {
   if (!weights.length || !goal.targetWeight || !goal.targetDate) return null;
   const last = weights.at(-1).date, cur = ma7(weights, last), tw = +goal.targetWeight;
-  const dir = Math.sign(tw - weights[0].lb) || -1;                  // -1 = losing
+  const dir = Math.sign(tw - weights[0].kg) || -1;                  // -1 = losing
   const left = dn(goal.targetDate) - dn(now), s = slope(weights);
   const reached = dir * (cur - tw) >= 0;
   const need = left > 0 ? (tw - cur) / left : null;
@@ -37,23 +37,28 @@ export function projection(weights, goal, now) {
 }
 
 // Mifflin-St Jeor x 1.55 (15k steps + lifting). Deficit capped at 1000 kcal/day, floor at BMR.
-export function deriveTargets({ lb, goalLb, daysLeft, heightCm, age, sex }) {
-  const bmr = 10 * lb / 2.2046 + 6.25 * heightCm - 5 * age + (sex === 'f' ? -161 : 5);
-  const deficit = Math.min(Math.max((lb - goalLb) / daysLeft * 3500, 0), 1000);
+// Protein 2.2 g/kg and fat 0.66 g/kg of goal weight, carbs fill the rest.
+export function deriveTargets({ kg, goalKg, daysLeft, heightCm, age, sex }) {
+  const bmr = 10 * kg + 6.25 * heightCm - 5 * age + (sex === 'f' ? -161 : 5);
+  const deficit = Math.min(Math.max((kg - goalKg) / daysLeft * 7700, 0), 1000);
   const kcal = Math.round(Math.max(bmr, bmr * 1.55 - deficit) / 50) * 50;
-  const protein = Math.round(goalLb), fat = Math.round(goalLb * 0.3);
+  const protein = Math.round(goalKg * 2.2), fat = Math.round(goalKg * 0.66);
   return { kcal, protein, fat, carbs: Math.max(0, Math.round((kcal - protein * 4 - fat * 9) / 4)) };
 }
 
 export const e1rm = s => s.reps <= 1 ? s.w : s.w * (1 + s.reps / 30);   // Epley
 
-// double progression: all top-weight sets at `hi` reps -> add weight, else add a rep
-export function hint(last, lo = 8, hi = 12, inc = 5) {
-  if (!last.length) return { w: null, reps: lo, text: `New: pick a weight for ${lo}–${hi} reps` };
+// "8-12" -> [8, 12], "10" -> [10, 10]
+export const parseReps = t => { const [a, b] = String(t).split(/[-–]/).map(n => parseInt(n)); return a ? [a, b || a] : [8, 12]; };
+
+// double progression: all target sets at top weight hit `hi` reps -> add weight, else add a rep
+export function hint(last, lo = 8, hi = 12, sets = 1, inc = 2.5) {
+  const range = lo === hi ? lo : `${lo}–${hi}`;
+  if (!last.length) return { w: null, reps: lo, text: `New: pick a weight for ${sets} × ${range} reps` };
   const w = Math.max(...last.map(s => s.w)), top = last.filter(s => s.w === w);
-  if (top.every(s => s.reps >= hi)) return { w: w + inc, reps: lo, text: `Hit ${hi}s → go ${w + inc} lb × ${lo}+` };
+  if (top.length >= sets && top.every(s => s.reps >= hi)) return { w: w + inc, reps: lo, text: `Hit ${sets} × ${hi} → go ${w + inc} kg × ${lo}+` };
   const r = Math.min(Math.min(...top.map(s => s.reps)) + 1, hi);
-  return { w, reps: r, text: `Stay ${w} lb, aim ${r}+ reps every set` };
+  return { w, reps: r, text: `Stay ${w} kg, aim ${sets} × ${r}+` };
 }
 
 // "12,345" / "12.345" (thousands) / "12345.6" (fraction) -> 12345
@@ -82,7 +87,7 @@ export function cronometer(text) {
   if (di < 0) return out;
   if (col('Metric') >= 0) {
     for (const r of rows) if (/weight/i.test(r[col('Metric')]))
-      out.weights.push({ date: r[di], lb: +(num(r[col('Amount')]) * (/kg/i.test(r[col('Unit')]) ? 2.20462 : 1)).toFixed(1) });
+      out.weights.push({ date: r[di], kg: +(num(r[col('Amount')]) / (/lb/i.test(r[col('Unit')]) ? 2.20462 : 1)).toFixed(1) });
     return out;
   }
   if (col('Energy (kcal)') < 0) return out;

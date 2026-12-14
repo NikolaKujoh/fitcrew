@@ -9,8 +9,8 @@ const MEALS = ['Meal 1', 'Meal 2', 'Snack'];
 
 // ---------- storage: IndexedDB, mirrored in memory (S) ----------
 // ponytail: everything is loaded into memory; fine for years of one person's logs.
-const STORES = { exercises: 'id', workouts: 'id', sets: 'id', foods: 'id', log: 'id', weights: 'date', steps: 'date', photos: 'id', kv: 'k' };
-let db, S = {}, tab = 'home', nutDate = L.today();
+const STORES = { exercises: 'id', workouts: 'id', sets: 'id', foods: 'id', log: 'id', weights: 'date', steps: 'date', photos: 'id', kv: 'k', plans: 'id' };
+let db, S = {}, tab = 'home', nutDate = L.today(), openPlan = null;
 
 const req = (store, mode, op) => new Promise((res, rej) => {
   const r = op(db.transaction(store, mode).objectStore(store));
@@ -39,6 +39,7 @@ const bulk = (ops, clear = false) => new Promise((res, rej) => {
 async function load() { for (const s in STORES) S[s] = await req(s, 'readonly', os => os.getAll()); }
 const kv = k => S.kv.find(x => x.k === k) || { k };
 const goals = () => ({ kcal: 2200, protein: 190, carbs: 200, fat: 70, steps: 15000, heightCm: 194, ...kv('goals') });
+const exName = id => S.exercises.find(e => e.id === id)?.name || '(deleted)';
 const weights = () => [...S.weights].sort((a, b) => a.date.localeCompare(b.date));
 
 // ---------- small UI helpers ----------
@@ -60,18 +61,18 @@ function chart(lines, h = 110) {
 }
 const weightChart = (W, days) => {
   const from = L.dn(L.today()) - days, w = W.filter(x => L.dn(x.date) > from);
-  return chart([{ pts: w.map(x => [L.dn(x.date), x.lb]), dots: true, cls: 'raw' },
+  return chart([{ pts: w.map(x => [L.dn(x.date), x.kg]), dots: true, cls: 'raw' },
                 { pts: w.map(x => [L.dn(x.date), L.ma7(W, x.date)]), cls: 'ma' }]);
 };
 function projLine(W, g) {
   if (!g.targetWeight || !g.targetDate) return '<p class="muted small">Set a goal weight and date in Settings.</p>';
   const p = L.projection(W, g, L.today());
   if (!p) return '<p class="muted small">Log a weigh-in to see your projection.</p>';
-  if (p.reached) return `<p class="good">Goal of ${r1(g.targetWeight)} lb reached.</p>`;
-  if (p.left <= 0) return `<p class="bad">Target date passed · ${r1(Math.abs(p.cur - g.targetWeight))} lb to go</p>`;
-  const trend = p.slope == null ? 'trend after 3+ weigh-ins' : `trend ${r1(p.slope * 7)} lb/wk`;
-  return `<p class="${p.slope == null ? 'muted' : p.ok ? 'good' : 'bad'} small">${p.slope == null ? '' : p.ok ? 'On track · ' : 'Behind · '}need ${r1(p.need * 7)} lb/wk, ${trend}${p.eta ? ` · ETA ${fmt(p.eta)}` : ''}</p>
-    <p class="muted small">Goal ${r1(g.targetWeight)} lb by ${fmt(g.targetDate)} · ${Math.ceil(p.left / 7)} wk left</p>`;
+  if (p.reached) return `<p class="good">Goal of ${r1(g.targetWeight)} kg reached.</p>`;
+  if (p.left <= 0) return `<p class="bad">Target date passed · ${r1(Math.abs(p.cur - g.targetWeight))} kg to go</p>`;
+  const trend = p.slope == null ? 'trend after 3+ weigh-ins' : `trend ${r1(p.slope * 7)} kg/wk`;
+  return `<p class="${p.slope == null ? 'muted' : p.ok ? 'good' : 'bad'} small">${p.slope == null ? '' : p.ok ? 'On track · ' : 'Behind · '}need ${r1(p.need * 7)} kg/wk, ${trend}${p.eta ? ` · ETA ${fmt(p.eta)}` : ''}</p>
+    <p class="muted small">Goal ${r1(g.targetWeight)} kg by ${fmt(g.targetDate)} · ${Math.ceil(p.left / 7)} wk left</p>`;
 }
 function dayTotals(date) {
   const t = { kcal: 0, p: 0, c: 0, f: 0, micros: {} };
@@ -93,13 +94,13 @@ const V = {
     return `<h1>${new Date().toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' })}</h1>
     <section class="card">
       <div class="label">Weight</div>
-      <div class="big">${last ? r1(last.lb) : '–'}<small> lb</small></div>
+      <div class="big">${last ? r1(last.kg) : '–'}<small> kg</small></div>
       <div class="row muted small"><span>7-day avg <b>${last ? r1(L.ma7(W, last.date)) : '–'}</b></span>
-        <span>${isNaN(wk) || wk == null ? '' : `${wk > 0 ? '+' : ''}${r1(wk)} lb vs last week`}</span></div>
+        <span>${isNaN(wk) || wk == null ? '' : `${wk > 0 ? '+' : ''}${r1(wk)} kg vs last week`}</span></div>
       ${projLine(W, g)}
       ${weightChart(W, 30)}
       <form class="inline" onsubmit="A.weigh(event)">
-        <input name="lb" type="number" step="0.1" inputmode="decimal" placeholder="Today's weight (lb)" required>
+        <input name="kg" type="number" step="0.1" inputmode="decimal" placeholder="Today's weight (kg)" required>
         <button>Log</button></form>
     </section>
     <section class="card">
@@ -128,27 +129,36 @@ const V = {
     const act = S.workouts.find(w => !w.done);
     if (act) return session(act);
     const hist = [...S.workouts].sort((a, b) => b.date.localeCompare(a.date) || b.id - a.id).slice(0, 8);
+    const plans = [...S.plans].sort((a, b) => a.id - b.id), exs = [...S.exercises].sort((a, b) => a.name.localeCompare(b.name));
     return `<h1>Workout</h1>
-    <div class="grid2"><button class="hero" onclick="A.start('Upper')">Start Upper</button><button class="hero" onclick="A.start('Lower')">Start Lower</button></div>
+    <div class="grid2">${plans.map(p => `<button class="hero" onclick="A.start(${p.id})">${esc(p.name)}<small>${p.items.length} exercises</small></button>`).join('')}</div>
     ${hist.length ? `<section class="card"><div class="label">Recent</div>${hist.map(w => {
       const s = S.sets.filter(x => x.workoutId === w.id);
-      return `<div class="row line"><span>${fmt(w.date)} · ${esc(w.tpl)}</span><span class="muted">${s.length} sets · ${r0(s.reduce((a, x) => a + x.w * x.reps, 0))} lb</span></div>`;
+      return `<div class="row line"><span>${fmt(w.date)} · ${esc(w.name || w.tpl)}</span><span class="muted">${s.length} sets · ${r0(s.reduce((a, x) => a + x.w * x.reps, 0))} kg</span></div>`;
     }).join('')}</section>` : ''}
+    <section class="card"><div class="label">Plans · tap to edit</div>
+    ${plans.map(p => `<details ${openPlan === p.id ? 'open' : ''}><summary><span>${esc(p.name)}</span><span class="muted small">${p.items.reduce((a, it) => a + it.sets, 0)} sets</span></summary>
+      ${p.items.map((it, i) => `<div class="row line"><span>${esc(exName(it.exId))}</span><span class="muted small nowrap">${it.sets} × ${esc(it.reps)}${i
+        ? `<button class="x" onclick="A.moveItem(${p.id}, ${i})" aria-label="Move up">↑</button>` : ''}<button class="x" onclick="A.delItem(${p.id}, ${i})" aria-label="Remove">✕</button></span></div>`).join('')}
+      <form class="inline" onsubmit="A.addItem(event, ${p.id})">
+        <select name="exId" aria-label="Exercise">${exs.map(e => `<option value="${e.id}">${esc(e.name)}</option>`).join('')}</select>
+        <input name="sets" class="n" type="number" inputmode="numeric" min="1" value="3" aria-label="Target sets">
+        <input name="reps" class="n" value="8-12" aria-label="Target reps, e.g. 8-12 or 10">
+        <button>Add</button></form>
+      <p class="muted small">Sets × reps. Reps can be a range (8-12) or a number (5).</p>
+      <button class="danger small" onclick="A.delPlan(${p.id})">Delete plan</button></details>`).join('')}
+      <form class="inline" onsubmit="A.addPlan(event)"><input name="name" placeholder="New plan, e.g. Push Day" required><button>Create</button></form></section>
     <section class="card"><div class="label">Exercises · PRs</div>
-    ${[...S.exercises].sort((a, b) => (a.tpl || 'z').localeCompare(b.tpl || 'z') || a.id - b.id).map(e => {
+    ${exs.map(e => {
       const sets = S.sets.filter(s => s.exId === e.id), best = sets.reduce((b, s) => L.e1rm(s) > L.e1rm(b || { w: 0, reps: 0 }) ? s : b, null);
       const byW = {}; for (const s of sets) byW[s.workoutId] = Math.max(byW[s.workoutId] || 0, L.e1rm(s));
       const pts = Object.entries(byW).map(([wid, v]) => [L.dn(S.workouts.find(w => w.id === +wid)?.date || L.today()), v]).sort((a, b) => a[0] - b[0]);
-      return `<details><summary><span>${esc(e.name)}</span><span class="muted small">${best ? `${r1(best.w)}×${best.reps} · e1RM ${r0(L.e1rm(best))}` : 'no sets'}</span></summary>
+      return `<details><summary><span>${esc(e.name)}</span><span class="muted small">${best ? `${r1(best.w)} kg × ${best.reps} · e1RM ${r0(L.e1rm(best))}` : 'no sets'}</span></summary>
         ${chart([{ pts, cls: 'ma' }], 90)}
-        <div class="row"><select onchange="A.setTpl(${e.id}, this.value)">${['Upper', 'Lower', ''].map(t => `<option value="${t}" ${e.tpl === t ? 'selected' : ''}>${t || 'Not in a template'}</option>`).join('')}</select>
-        <span class="muted small">${esc(e.muscle)} · ${e.lo}–${e.hi} reps</span><button class="danger" onclick="A.delEx(${e.id})">Delete</button></div></details>`;
+        <div class="row"><span class="muted small">${esc(e.muscle)}</span><button class="danger" onclick="A.delEx(${e.id})">Delete</button></div></details>`;
     }).join('')}
-    <form onsubmit="A.addEx(event)" class="stack">
-      <input name="name" placeholder="New exercise" required>
-      <div class="grid3"><input name="muscle" placeholder="Muscle"><input name="lo" type="number" inputmode="numeric" placeholder="Min reps" value="8"><input name="hi" type="number" inputmode="numeric" placeholder="Max reps" value="12"></div>
-      <div class="inline"><select name="tpl"><option>Upper</option><option>Lower</option><option value="">No template</option></select><button>Add</button></div>
-    </form></section>`;
+    <form onsubmit="A.addEx(event)" class="inline"><input name="name" placeholder="New exercise" required><input name="muscle" class="m" placeholder="Muscle"><button>Add</button></form>
+    </section>`;
   },
 
   nutrition() {
@@ -198,12 +208,12 @@ const V = {
     <section class="card"><div class="label">Weigh-in</div>
       <form class="inline" onsubmit="A.weigh(event)">
         <input name="date" type="date" value="${L.today()}" max="${L.today()}">
-        <input name="lb" type="number" step="0.1" inputmode="decimal" placeholder="lb" required><button>Log</button></form>
+        <input name="kg" type="number" step="0.1" inputmode="decimal" placeholder="kg" required><button>Log</button></form>
       ${projLine(W, g)}
       ${weightChart(W, 90)}
       <div class="muted small legend"><i class="dot raw"></i> weigh-in <i class="dot ma"></i> 7-day avg</div>
       ${W.slice(-14).reverse().map(w => `<div class="row line"><span>${fmt(w.date)}</span>
-        <span>${r1(w.lb)} <span class="muted small">avg ${r1(L.ma7(W, w.date))}</span> <button class="x" onclick="A.delWeight('${w.date}')" aria-label="Delete">✕</button></span></div>`).join('')}
+        <span>${r1(w.kg)} <span class="muted small">avg ${r1(L.ma7(W, w.date))}</span> <button class="x" onclick="A.delWeight('${w.date}')" aria-label="Delete">✕</button></span></div>`).join('')}
     </section>
     <section class="card"><div class="row"><div class="label">Progress photos</div>
       <label class="btn ghost small">Add photo<input type="file" accept="image/*" hidden onchange="A.addPhoto(this)"></label></div>
@@ -219,7 +229,7 @@ const V = {
     return `<h1>Settings</h1>
     <section class="card"><div class="label">Goal</div>
       <form onsubmit="A.saveGoals(event)" class="stack">
-        ${f('targetWeight', 'Target weight (lb)')}${f('targetDate', 'Target date', 'date')}
+        ${f('targetWeight', 'Target weight (kg)')}${f('targetDate', 'Target date', 'date')}
         <div class="label sub">Daily targets</div>
         ${f('kcal', 'Calories')}${f('protein', 'Protein (g)')}${f('carbs', 'Carbs (g)')}${f('fat', 'Fat (g)')}${f('steps', 'Steps')}
         <div class="label sub">For “Derive targets”</div>
@@ -247,24 +257,29 @@ const V = {
 };
 
 function session(w) {
-  const exs = S.exercises.filter(e => e.tpl === w.tpl || S.sets.some(s => s.workoutId === w.id && s.exId === e.id));
+  const plan = S.plans.find(p => p.id === w.planId) || S.plans.find(p => p.name === w.tpl);
+  const items = [...(plan?.items || [])];
+  for (const s of S.sets.filter(s => s.workoutId === w.id)) if (!items.some(it => it.exId === s.exId)) items.push({ exId: s.exId, sets: 1, reps: '8-12' });
   const doneIds = new Set(S.workouts.filter(x => x.done).map(x => x.id));
-  return `<div class="row"><h1>${esc(w.tpl)}</h1><button onclick="A.finish(${w.id})">Finish</button></div>
-  ${exs.map(e => {
+  return `<div class="row"><h1>${esc(w.name || w.tpl)}</h1><button onclick="A.finish(${w.id})">Finish</button></div>
+  ${items.map(it => {
+    const e = S.exercises.find(x => x.id === it.exId);
+    if (!e) return '';
+    const [lo, hi] = L.parseReps(it.reps);
     const prevW = S.sets.filter(s => s.exId === e.id && doneIds.has(s.workoutId)).sort((a, b) => b.id - a.id)[0]?.workoutId;
     const prev = S.sets.filter(s => s.workoutId === prevW && s.exId === e.id);
     const cur = S.sets.filter(s => s.workoutId === w.id && s.exId === e.id).sort((a, b) => a.id - b.id);
-    const h = L.hint(prev, e.lo, e.hi), best = Math.max(0, ...S.sets.filter(s => s.exId === e.id && s.workoutId !== w.id).map(L.e1rm));
-    return `<section class="card"><div class="row"><b>${esc(e.name)}</b><span class="muted small">${e.lo}–${e.hi}</span></div>
+    const h = L.hint(prev, lo, hi, it.sets), best = Math.max(0, ...S.sets.filter(s => s.exId === e.id && s.workoutId !== w.id).map(L.e1rm));
+    return `<section class="card"><div class="row"><b>${esc(e.name)}</b><span class="small ${cur.length >= it.sets ? 'good' : 'muted'}">${cur.length}/${it.sets} sets · ${esc(it.reps)} reps</span></div>
       <p class="muted small">${prev.length ? 'Last: ' + prev.map(s => `${r1(s.w)}×${s.reps}`).join(' · ') : 'No previous session'}</p>
       <p class="hint small">${esc(h.text)}</p>
-      ${cur.map((s, i) => `<div class="row line"><span>${i + 1}. <b>${r1(s.w)}</b> lb × <b>${s.reps}</b>${L.e1rm(s) > best && best ? ' <span class="pr">PR</span>' : ''}</span>
+      ${cur.map((s, i) => `<div class="row line"><span>${i + 1}. <b>${r1(s.w)}</b> kg × <b>${s.reps}</b>${L.e1rm(s) > best && best ? ' <span class="pr">PR</span>' : ''}</span>
         <button class="x" onclick="A.delSet(${s.id})" aria-label="Delete set">✕</button></div>`).join('')}
       <form class="inline" onsubmit="A.addSet(event, ${w.id}, ${e.id})">
-        <input name="w" type="number" step="any" inputmode="decimal" placeholder="lb" value="${cur.at(-1)?.w ?? h.w ?? ''}" required>
+        <input name="w" type="number" step="any" inputmode="decimal" placeholder="kg" value="${cur.at(-1)?.w ?? h.w ?? ''}" required>
         <input name="reps" type="number" inputmode="numeric" placeholder="reps (${h.reps})" required>
         <button>+ Set</button></form></section>`;
-  }).join('') || '<p class="muted">No exercises in this template. Add some on the Workout tab.</p>'}`;
+  }).join('') || '<p class="muted">This plan has no exercises. Finish, then add some under Plans.</p>'}`;
 }
 
 const urls = new Map();
@@ -278,7 +293,7 @@ const setSteps = (count, source) => save('steps', { date: L.today(), count, sour
 window.A = {
   go(t) { tab = t; render(true); },
   day(d) { nutDate = L.nd(L.dn(nutDate) + d); render(); },
-  async weigh(e) { const f = form(e); await save('weights', { date: f.date || L.today(), lb: +f.lb }); render(); },
+  async weigh(e) { const f = form(e); await save('weights', { date: f.date || L.today(), kg: +f.kg }); render(); },
   async delWeight(d) { if (confirm(`Delete weigh-in for ${fmt(d)}?`)) { await remove('weights', d); render(); } },
   async steps(e) { await setSteps(num(form(e).n), 'manual'); render(); },
   async pasteSteps() {
@@ -286,7 +301,7 @@ window.A = {
     catch { alert('No step count on the clipboard. Run the steps Shortcut first.'); }
   },
 
-  async start(tpl) { await save('workouts', { date: L.today(), tpl, done: false }); render(); },
+  async start(planId) { await save('workouts', { date: L.today(), planId, name: S.plans.find(p => p.id === planId).name, done: false }); render(); },
   async addSet(e, workoutId, exId) { const f = form(e); await save('sets', { workoutId, exId, w: num(f.w), reps: num(f.reps) }); render(); },
   async delSet(id) { await remove('sets', id); render(); },
   async finish(id) {
@@ -295,12 +310,26 @@ window.A = {
     else await remove('workouts', id);
     render();
   },
-  async addEx(e) { const f = form(e); await save('exercises', { name: f.name.trim(), muscle: f.muscle, tpl: f.tpl, lo: num(f.lo) || 8, hi: num(f.hi) || 12 }); render(); },
-  async setTpl(id, tpl) { await save('exercises', { ...S.exercises.find(x => x.id === id), tpl }); render(); },
+  async addEx(e) { const f = form(e); await save('exercises', { name: f.name.trim(), muscle: f.muscle.trim() }); render(); },
   async delEx(id) {
-    if (!confirm('Delete this exercise and all its logged sets?')) return;
-    await bulk({ exercises: { del: [id] }, sets: { del: S.sets.filter(s => s.exId === id).map(s => s.id) } });
+    if (!confirm('Delete this exercise and its logged sets, and remove it from plans?')) return;
+    await bulk({ exercises: { del: [id] }, sets: { del: S.sets.filter(s => s.exId === id).map(s => s.id) },
+      plans: { put: S.plans.map(p => ({ ...p, items: p.items.filter(it => it.exId !== id) })) } });
     await load(); render();
+  },
+  async addPlan(e) { openPlan = (await save('plans', { name: form(e).name.trim(), items: [] })).id; render(); },
+  async delPlan(id) { if (confirm('Delete this plan? Logged workouts are kept.')) { await remove('plans', id); render(); } },
+  async addItem(e, id) {
+    const f = form(e), p = S.plans.find(x => x.id === id), [lo, hi] = L.parseReps(f.reps);
+    if (!f.exId) return;
+    openPlan = id;
+    await save('plans', { ...p, items: [...p.items, { exId: +f.exId, sets: Math.max(1, num(f.sets) || 3), reps: lo === hi ? `${lo}` : `${lo}-${hi}` }] }); render();
+  },
+  async delItem(id, i) { const p = S.plans.find(x => x.id === id); openPlan = id; await save('plans', { ...p, items: p.items.filter((_, j) => j !== i) }); render(); },
+  async moveItem(id, i) {
+    const p = S.plans.find(x => x.id === id), items = [...p.items];
+    [items[i - 1], items[i]] = [items[i], items[i - 1]];
+    openPlan = id; await save('plans', { ...p, items }); render();
   },
 
   async addLog(e) {
@@ -354,11 +383,11 @@ window.A = {
   derive(fm) {
     const f = Object.fromEntries(new FormData(fm)), W = weights();
     if (!W.length || !f.targetWeight || !f.targetDate || !f.age || !f.heightCm) return alert('Needs a weigh-in plus target weight, target date, height and age.');
-    const lb = L.ma7(W, W.at(-1).date), daysLeft = Math.max(7, L.dn(f.targetDate) - L.dn(L.today()));
-    const t = L.deriveTargets({ lb, goalLb: +f.targetWeight, daysLeft, heightCm: +f.heightCm, age: +f.age, sex: f.sex });
-    const wanted = (lb - f.targetWeight) / daysLeft * 7;
+    const kg = L.ma7(W, W.at(-1).date), daysLeft = Math.max(7, L.dn(f.targetDate) - L.dn(L.today()));
+    const t = L.deriveTargets({ kg, goalKg: +f.targetWeight, daysLeft, heightCm: +f.heightCm, age: +f.age, sex: f.sex });
+    const wanted = (kg - f.targetWeight) / daysLeft * 7;
     for (const k of ['kcal', 'protein', 'carbs', 'fat']) fm.elements[k].value = t[k];
-    alert(`Suggested ${t.kcal} kcal, ${t.protein} g protein. Your goal needs ${r1(wanted)} lb/week; the deficit is capped at 1000 kcal/day (~2 lb/week), so the projection may read "Behind". Review, then Save.`);
+    alert(`Suggested ${t.kcal} kcal, ${t.protein} g protein. Your goal needs ${r1(wanted)} kg/week; the deficit is capped at 1000 kcal/day (~0.9 kg/week), so the projection may read "Behind". Review, then Save.`);
   },
 
   async exportJSON() {
@@ -376,7 +405,7 @@ window.A = {
       if (!confirm(`Replace ALL data on this device with the backup from ${d.at?.slice(0, 10)}?`)) return;
       d.photos = await Promise.all((d.photos || []).map(async p => ({ ...p, blob: await (await fetch(p.blob)).blob() })));
       await bulk(Object.fromEntries(Object.keys(STORES).map(s => [s, { put: d[s] || [] }])), true);
-      urls.clear(); await load(); render(); alert('Restored');
+      urls.clear(); await load(); await upgrade(); render(); alert('Restored');
     } catch (err) { alert('Restore failed, nothing changed: ' + err.message); }
     input.value = '';
   },
@@ -413,13 +442,38 @@ async function refreshTip() {
 }
 
 // ---------- seed + boot ----------
-const SEED = [
-  ['Bench Press', 'Chest', 'Upper', 6, 10], ['Barbell Row', 'Back', 'Upper', 6, 10], ['Overhead Press', 'Shoulders', 'Upper', 6, 10],
-  ['Lat Pulldown', 'Back', 'Upper', 8, 12], ['Incline Dumbbell Press', 'Chest', 'Upper', 8, 12], ['Barbell Curl', 'Biceps', 'Upper', 10, 15],
-  ['Triceps Pushdown', 'Triceps', 'Upper', 10, 15], ['Back Squat', 'Quads', 'Lower', 6, 10], ['Romanian Deadlift', 'Hamstrings', 'Lower', 6, 10],
-  ['Leg Press', 'Quads', 'Lower', 10, 15], ['Leg Curl', 'Hamstrings', 'Lower', 10, 15], ['Standing Calf Raise', 'Calves', 'Lower', 10, 15],
-  ['Hanging Leg Raise', 'Core', 'Lower', 10, 15],
-];
+const SEED = [['Bench Press', 'Chest'], ['Barbell Row', 'Back'], ['Overhead Press', 'Shoulders'], ['Lat Pulldown', 'Back'],
+  ['Incline Dumbbell Press', 'Chest'], ['Barbell Curl', 'Biceps'], ['Triceps Pushdown', 'Triceps'], ['Back Squat', 'Quads'],
+  ['Romanian Deadlift', 'Hamstrings'], ['Leg Press', 'Quads'], ['Leg Curl', 'Hamstrings'], ['Standing Calf Raise', 'Calves'],
+  ['Hanging Leg Raise', 'Core'], ['Dumbbell Lateral Raise', 'Shoulders']];
+const PLANS = {
+  Upper: [['Bench Press', 3, '6-10'], ['Barbell Row', 3, '6-10'], ['Overhead Press', 3, '6-10'], ['Lat Pulldown', 3, '8-12'],
+    ['Incline Dumbbell Press', 3, '8-12'], ['Barbell Curl', 2, '10-15'], ['Triceps Pushdown', 2, '10-15']],
+  Lower: [['Back Squat', 3, '6-10'], ['Romanian Deadlift', 3, '6-10'], ['Leg Press', 3, '10-15'], ['Leg Curl', 3, '10-15'],
+    ['Standing Calf Raise', 3, '10-15'], ['Hanging Leg Raise', 3, '10-15']],
+  'Full Body': [['Back Squat', 3, '6-10'], ['Bench Press', 3, '6-10'], ['Barbell Row', 3, '8-12'], ['Romanian Deadlift', 2, '8-12'],
+    ['Overhead Press', 2, '8-12'], ['Dumbbell Lateral Raise', 2, '12-15']],
+};
+
+// runs at boot and after a restore, so old backups come in right too
+async function upgrade() {
+  if (!S.kv.some(x => x.k === 'kg')) {   // v1 stored pounds. ponytail: drop this block once the phone has run v2
+    const K = 2.20462, g = kv('goals');
+    await bulk({ weights: { put: S.weights.map(w => 'lb' in w ? { date: w.date, kg: +(w.lb / K).toFixed(1) } : w) },
+      sets: { put: S.sets.map(s => ({ ...s, w: Math.round(s.w / K * 2) / 2 })) },
+      kv: { put: [{ k: 'kg' }, ...(g.targetWeight ? [{ ...g, targetWeight: +(g.targetWeight / K).toFixed(1) }] : [])] } });
+    await load();
+  }
+  if (!S.kv.some(x => x.k === 'plans')) {
+    const missing = SEED.filter(([n]) => !S.exercises.some(e => e.name === n));
+    await bulk({ exercises: { put: missing.map(([name, muscle]) => ({ name, muscle })) } });
+    await load();
+    const id = n => S.exercises.find(e => e.name === n)?.id;
+    await bulk({ plans: { put: Object.entries(PLANS).map(([name, items]) => ({ name, items: items.map(([n, sets, reps]) => ({ exId: id(n), sets, reps })) })) },
+      kv: { put: [{ k: 'plans' }] } });
+    await load();
+  }
+}
 
 function render(nav) {
   $('main').innerHTML = V[tab]();
@@ -429,15 +483,12 @@ function render(nav) {
 }
 
 db = await new Promise((res, rej) => {
-  const r = indexedDB.open('fitcrew', 1);
-  r.onupgradeneeded = () => { for (const [n, k] of Object.entries(STORES)) r.result.createObjectStore(n, { keyPath: k, autoIncrement: k === 'id' }); };
+  const r = indexedDB.open('fitcrew', 2);
+  r.onupgradeneeded = () => { for (const [n, k] of Object.entries(STORES)) if (!r.result.objectStoreNames.contains(n)) r.result.createObjectStore(n, { keyPath: k, autoIncrement: k === 'id' }); };
   r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
 });
 await load();
-if (!S.kv.some(x => x.k === 'seeded')) {
-  await bulk({ exercises: { put: SEED.map(([name, muscle, tpl, lo, hi]) => ({ name, muscle, tpl, lo, hi })) }, kv: { put: [{ k: 'seeded' }] } });
-  await load();
-}
+await upgrade();
 const qs = new URLSearchParams(location.search);
 if (qs.get('steps')) { await setSteps(L.parseSteps(qs.get('steps')), 'shortcut'); history.replaceState(null, '', location.pathname); }
 document.querySelectorAll('nav button').forEach(b => b.onclick = () => A.go(b.dataset.tab));
